@@ -18,7 +18,7 @@ app.use(cors());
 
 // --- 2. IN-MEMORY STATE (Saves Database Storage) ---
 const liveVessels = new Map();
-const recentlyLoggedDark = new Set();
+const recentlyLoggedDark = new Map(); // UPGRADED: Now tracks EXACTLY when they went dark
 
 // --- 3. AISSTREAM WORKER (Live RAM Feed) ---
 function connectAIS() {
@@ -52,6 +52,30 @@ function connectAIS() {
                     cog: report.Cog,
                     last_updated: Date.now()
                 });
+
+                // --- REAPPEARANCE DETECTOR ---
+                if (recentlyLoggedDark.has(mmsi)) {
+                    const timeWentDark = recentlyLoggedDark.get(mmsi);
+                    const timeOfflineMs = Date.now() - timeWentDark;
+                    const minutesOffline = Math.floor(timeOfflineMs / 60000);
+
+                    if (minutesOffline >= 10) {
+                        console.log(`[DARK FLEET] CAUGHT REAPPEARANCE: ${meta.ShipName || "UNKNOWN"} resurfaced after ${minutesOffline} mins!`);
+                        
+                        // Save the event permanently to Supabase
+                        supabase.from('dark_fleet_reappearances').insert({
+                            mmsi: String(mmsi),
+                            ship_name: meta.ShipName || "UNKNOWN",
+                            time_went_dark: new Date(timeWentDark).toISOString(),
+                            time_reappeared: new Date().toISOString(),
+                            minutes_offline: minutesOffline
+                        }).then(({ error }) => {
+                            if (error) console.error("Failed to log reappearance:", error.message);
+                        });
+                    }
+                    // Remove from the dark list because it is back online
+                    recentlyLoggedDark.delete(mmsi);
+                }
             }
         } catch (e) {}
     });
@@ -101,8 +125,11 @@ async function detectDarkFleet() {
 
         if (!error) {
             console.log(`[DARK FLEET] Tactical Anomaly: ${v.vessel_name} went dark in monitored zone! Saved to DB.`);
-            recentlyLoggedDark.add(v.mmsi);
-            // Forget after 24h so a re-appearance can be re-flagged tomorrow
+            
+            // Start the stopwatch for the reappearance detector
+            recentlyLoggedDark.set(v.mmsi, v.last_updated); 
+            
+            // Forget after 24h so a re-appearance can be re-flagged tomorrow if they go dark again
             setTimeout(() => recentlyLoggedDark.delete(v.mmsi), 24 * 60 * 60 * 1000);
         }
         liveVessels.delete(v.mmsi);
@@ -227,6 +254,34 @@ async function runRegionalSweep() {
 setInterval(runRegionalSweep, 300000); // Every 5 minutes
 
 
+// --- 5.5 HISTORICAL OIL AGGREGATOR (Runs every 1 Hour) ---
+async function takeOilSnapshot() {
+    try {
+        const { data, error } = await supabase
+            .from('india_intel')
+            .select('est_barrels')
+            .eq('category', 'TANKER');
+
+        if (!error && data) {
+            const activeTankers = data.length;
+            const totalBarrels = data.reduce((sum, ship) => sum + Number(ship.est_barrels), 0);
+
+            await supabase.from('oil_transit_history').insert({
+                region: "INDIAN_SUBCONTINENT",
+                active_tankers: activeTankers,
+                total_barrels: totalBarrels
+            });
+            console.log(`[ANALYTICS] Oil snapshot saved: ${activeTankers} tankers, ${totalBarrels.toFixed(2)} barrels.`);
+        }
+    } catch (err) {
+        console.error("[ANALYTICS ERROR]:", err.message);
+    }
+}
+// Run once on boot, then every 60 minutes
+setTimeout(takeOilSnapshot, 10000); 
+setInterval(takeOilSnapshot, 60 * 60 * 1000);
+
+
 // --- 6. EXPRESS API GATEWAYS ---
 
 // Route 0: Lightweight Ping for UptimeRobot (Keeps Render awake 24/7)
@@ -293,6 +348,60 @@ app.get("/api/radar", async (_req, res) => {
     } catch (error) {
         console.error("[FUSION API ERROR]:", error.message);
         res.status(500).json({ error: "Failed to fuse radar feeds." });
+    }
+});
+
+// Route 3: Dark Fleet Intelligence
+app.get("/api/dark-fleet", async (_req, res) => {
+    try {
+        const { data, error } = await supabase
+            .from('dark_fleet')
+            .select('*')
+            .order('time_went_dark', { ascending: false })
+            .limit(50); // Get the 50 most recent anomalies
+        if (error) throw error;
+        res.json(data || []);
+    } catch (err) {
+        res.status(500).json({ error: "Failed to fetch dark fleet data." });
+    }
+});
+
+// Route 4: Regional Analytics (Historical Oil Imports for Graphs)
+app.get("/api/analytics/india", async (_req, res) => {
+    try {
+        const { data, error } = await supabase
+            .from('oil_transit_history')
+            .select('*')
+            .eq('region', 'INDIAN_SUBCONTINENT')
+            .order('recorded_at', { ascending: true })
+            .limit(168); // Last ~7 days of hourly snapshots
+        if (error) throw error;
+        res.json(data || []);
+    } catch (err) {
+        res.status(500).json({ error: "Failed to fetch analytics." });
+    }
+});
+
+// Route 5: Live Active Oil Calculation
+app.get("/api/analytics/live-oil", async (_req, res) => {
+    try {
+        const { data, error } = await supabase
+            .from('india_intel')
+            .select('est_barrels')
+            .eq('category', 'TANKER');
+
+        if (error) throw error;
+
+        const activeTankers = data.length;
+        // Sum up all the barrels currently on the map
+        const totalBarrels = data.reduce((sum, ship) => sum + Number(ship.est_barrels), 0);
+
+        res.json({ 
+            active_tankers: activeTankers, 
+            total_barrels_in_transit: totalBarrels 
+        });
+    } catch (err) {
+        res.status(500).json({ error: "Failed to calculate live oil." });
     }
 });
 
