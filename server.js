@@ -176,7 +176,7 @@ async function runRegionalSweep() {
     const page = await browser.newPage();
 
     try {
-        await page.goto('https://www.marinetraffic.com', { waitUntil: 'networkidle2' });
+        await page.goto('https://www.marinetraffic.com', { waitUntil: 'domcontentloaded', timeout: 60000 });
         const targetZones = [
             {
                 name: "INDIA_SUBCONTINENT",
