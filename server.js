@@ -80,6 +80,11 @@ function connectAIS() {
         } catch (e) {}
     });
 
+    // --- SHOCK ABSORBER FOR AISSTREAM RATE LIMITS (429 ERROR) ---
+    ws.on('error', (error) => {
+        console.error(`[AIS CONNECTION ERROR] AISStream refused connection: ${error.message}`);
+    });
+
     ws.on('close', () => {
         console.log("[AIS] Disconnected. Reconnecting in 5s...");
         setTimeout(connectAIS, 5000);
